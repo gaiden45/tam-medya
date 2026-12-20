@@ -1,0 +1,270 @@
+name: Canlı Kapak Üret (Otomatik)
+
+on:
+  workflow_dispatch:
+    inputs:
+      steam_appid:
+        description: "Steam AppID (örn: 3681010)"
+        required: true
+        type: string
+      force:
+        description: "Zaten varsa üzerine yaz"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: live-cover-generator
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Repoyu indir
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: AppID doğrula ve mevcut dosyayı kontrol et
+        id: check
+        env:
+          APPID: ${{ inputs.steam_appid }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if ! [[ "$APPID" =~ ^[0-9]{1,16}$ ]]; then
+            echo "Geçersiz steam_appid: $APPID"
+            exit 1
+          fi
+          TARGET="live_covers/${APPID}.webp"
+          if [ -f "$TARGET" ] && [ "$FORCE" != "true" ]; then
+            echo "Zaten mevcut, atlanıyor: $TARGET"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: FFmpeg hazırla
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Steam fragmanından WebP üret
+        if: steps.check.outputs.skip == 'false'
+        id: render
+        env:
+          APPID: ${{ inputs.steam_appid }}
+        run: |
+          python3 - << 'PYEOF'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.parse
+          import urllib.request
+
+          APPID = os.environ["APPID"].strip()
+          OUT_DIR = "live_covers"
+          os.makedirs(OUT_DIR, exist_ok=True)
+          OUT_PATH = os.path.join(OUT_DIR, f"{APPID}.webp")
+
+          HEADERS = {
+              "User-Agent": (
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+              )
+          }
+
+
+          def http_get_bytes(url: str, timeout: int = 15) -> bytes:
+              req = urllib.request.Request(url, headers=HEADERS)
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  return resp.read()
+
+
+          def get_steam_trailer_url(appid: str) -> str:
+              url = f"https://store.steampowered.com/api/appdetails?appids={appid}&l=english"
+              data = json.loads(http_get_bytes(url, timeout=15).decode("utf-8", errors="ignore"))
+              entry = data.get(str(appid)) or {}
+              if not entry.get("success"):
+                  return ""
+              movies = (entry.get("data") or {}).get("movies") or []
+              for mv in movies:
+                  mp4 = mv.get("mp4") or {}
+                  if mp4.get("480"):
+                      return mp4["480"]
+                  if mp4.get("max"):
+                      return mp4["max"]
+                  webm = mv.get("webm") or {}
+                  if webm.get("480"):
+                      return webm["480"]
+                  if webm.get("max"):
+                      return webm["max"]
+                  if mv.get("hls_h264"):
+                      return mv["hls_h264"]
+              return ""
+
+
+          def download_hls_snippet_mp4(master_url: str, target_start_sec: float = 12.0, min_chunks: int = 2) -> str:
+              master_txt = http_get_bytes(master_url, timeout=15).decode("utf-8", errors="ignore")
+              lines = [ln.strip() for ln in master_txt.splitlines() if ln.strip()]
+
+              candidates = []
+              for i, ln in enumerate(lines):
+                  if ln.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines):
+                      m_bw = re.search(r"BANDWIDTH=(\d+)", ln)
+                      bw = int(m_bw.group(1)) if m_bw else 99999999
+                      m_res = re.search(r"RESOLUTION=(\d+)x(\d+)", ln)
+                      h = int(m_res.group(2)) if m_res else 1080
+                      uri = lines[i + 1]
+                      if not uri.startswith("#"):
+                          candidates.append((abs(h - 360), h, bw, uri))
+              if not candidates:
+                  return ""
+              candidates.sort(key=lambda x: (x[0], x[2]))
+              video_pl_url = urllib.parse.urljoin(master_url, candidates[0][3])
+
+              pl_txt = http_get_bytes(video_pl_url, timeout=15).decode("utf-8", errors="ignore")
+              pl_lines = [ln.strip() for ln in pl_txt.splitlines() if ln.strip()]
+
+              map_uri = ""
+              chunks = []
+              cur_dur = 3.0
+              for ln in pl_lines:
+                  if ln.startswith("#EXT-X-MAP:"):
+                      m = re.search(r'URI="([^"]+)"', ln)
+                      if m:
+                          map_uri = m.group(1)
+                  elif ln.startswith("#EXTINF:"):
+                      try:
+                          cur_dur = float(ln.split(":", 1)[1].split(",", 1)[0])
+                      except Exception:
+                          cur_dur = 3.0
+                  elif not ln.startswith("#"):
+                      chunks.append((ln, cur_dur))
+
+              if not map_uri or not chunks:
+                  return ""
+
+              elapsed = 0.0
+              start_idx = 0
+              for idx, (_, dur) in enumerate(chunks):
+                  if elapsed >= target_start_sec:
+                      start_idx = idx
+                      break
+                  elapsed += dur
+              if start_idx + min_chunks > len(chunks):
+                  start_idx = max(0, len(chunks) - min_chunks)
+              picked = [chunks[i][0] for i in range(start_idx, min(len(chunks), start_idx + min_chunks))]
+
+              raw_parts = [http_get_bytes(urllib.parse.urljoin(video_pl_url, map_uri), timeout=15)]
+              for ch in picked:
+                  raw_parts.append(http_get_bytes(urllib.parse.urljoin(video_pl_url, ch), timeout=20))
+
+              fd, tmp_mp4 = tempfile.mkstemp(prefix="tam_steam_", suffix=".mp4")
+              with os.fdopen(fd, "wb") as f:
+                  for part in raw_parts:
+                      f.write(part)
+              return tmp_mp4
+
+
+          def render_webp(video_url: str, out_path: str) -> bool:
+              tmp_path = out_path + ".tmp.webp"
+              local_mp4 = ""
+              is_hls = ".m3u8" in (video_url or "").lower()
+
+              if is_hls:
+                  for start_sec in (12.0, 6.0, 0.0):
+                      try:
+                          local_mp4 = download_hls_snippet_mp4(video_url, target_start_sec=start_sec, min_chunks=2)
+                      except Exception:
+                          local_mp4 = ""
+                      if local_mp4 and os.path.isfile(local_mp4) and os.path.getsize(local_mp4) > 20000:
+                          break
+                  if not local_mp4:
+                      return False
+
+              try:
+                  src = local_mp4 if local_mp4 else video_url
+                  seeks = ("0",) if local_mp4 else ("12", "4", "0")
+                  for seek_sec in seeks:
+                      cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                      if seek_sec != "0":
+                          cmd += ["-ss", seek_sec]
+                      cmd += [
+                          "-i", src,
+                          "-t", "4.0",
+                          "-vf", "fps=12,scale=320:180:force_original_aspect_ratio=increase,crop=320:180",
+                          "-vcodec", "libwebp",
+                          "-lossless", "0",
+                          "-compression_level", "4",
+                          "-q:v", "62",
+                          "-loop", "0",
+                          "-an",
+                          tmp_path,
+                      ]
+                      res = subprocess.run(cmd, timeout=60)
+                      if res.returncode == 0 and os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 15000:
+                          os.replace(tmp_path, out_path)
+                          return True
+                      if os.path.exists(tmp_path):
+                          os.remove(tmp_path)
+                  return False
+              finally:
+                  if local_mp4 and os.path.exists(local_mp4):
+                      os.remove(local_mp4)
+
+
+          trailer = get_steam_trailer_url(APPID)
+          if not trailer:
+              print(f"⚠️ Steam fragmanı bulunamadı (AppID: {APPID})")
+              sys.exit(0)
+
+          if not render_webp(trailer, OUT_PATH):
+              print(f"⚠️ WebP üretilemedi (AppID: {APPID})")
+              sys.exit(0)
+
+          kb = os.path.getsize(OUT_PATH) / 1024.0
+          print(f"✅ Üretildi: {OUT_PATH} ({kb:.0f} KB)")
+          PYEOF
+          if [ -f "live_covers/${APPID}.webp" ]; then
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: GitHub'a yükle (commit & push)
+        if: steps.check.outputs.skip == 'false' && steps.render.outputs.created == 'true'
+        env:
+          APPID: ${{ inputs.steam_appid }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "live_covers/${APPID}.webp"
+          if git diff --cached --quiet; then
+            echo "Değişiklik yok."
+          else
+            git commit -m "chore: canlı kapak eklendi (${APPID}.webp)"
+            git pull --rebase origin main
+            git push origin main
+          fi
+
+      - name: jsDelivr CDN önbelleğini yenile
+        if: steps.check.outputs.skip == 'false' && steps.render.outputs.created == 'true'
+        env:
+          APPID: ${{ inputs.steam_appid }}
+          REPO: ${{ github.repository }}
+        run: |
+          curl -sS "https://purge.jsdelivr.net/gh/${REPO}@main/live_covers/${APPID}.webp" || true
+          echo ""
